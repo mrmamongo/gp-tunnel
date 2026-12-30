@@ -5,7 +5,7 @@ import { version } from '../package.json';
 
 type PromptKind = 'username' | 'password' | 'mfa' | 'challenge' | 'gateway' | 'text';
 interface Prompt { requestId: string; kind: PromptKind; message: string; choices: string[]; }
-interface Snapshot { revision: number; state: string; message: string; active: boolean; cleanupRequired: boolean; portal: string; socksPort: number; prompt: Prompt | null; }
+interface Snapshot { revision: number; state: string; message: string; active: boolean; cleanupRequired: boolean; portal: string; socksPort: number; prompt: Prompt | null; hasLog?: boolean; }
 interface Settings { portal: string; username: string; socksPort: number; gateway: string; }
 interface Credential { portal?: string | null; username: string; password: string; }
 type UpdateStatus =
@@ -27,6 +27,7 @@ const ui = {
   installUpdate: $<HTMLButtonElement>('install-update'), updateResult: $('update-result'),
   speed: $('speed'), speedTest: $<HTMLButtonElement>('speed-test'), speedResult: $('speed-result'),
   gatewayCurrent: $('gateway-current'), resetGateway: $<HTMLButtonElement>('reset-gateway'),
+  openLog: $<HTMLButtonElement>('open-log'),
 };
 let snapshot: Snapshot = { revision: -1, state: 'idle', message: 'Не подключён', active: false, cleanupRequired: false, portal: '', socksPort: 1080, prompt: null };
 let ready = false;
@@ -123,6 +124,7 @@ function render() {
       if (control instanceof HTMLInputElement && (p.kind === 'mfa' || p.kind === 'challenge')) control.select();
     }
   }
+  ui.openLog.hidden = !(snapshot.state === 'error' && snapshot.hasLog);
   ui.speed.hidden = infoOpen || snapshot.state !== 'connected';
   ui.speedTest.disabled = speedBusy || !ready;
   ui.speedTest.textContent = speedBusy ? 'Измеряю…' : 'Тест';
@@ -196,6 +198,7 @@ ui.form.addEventListener('submit', async event => {
   finally { busy = false; render(); }
 });
 ui.cancel.addEventListener('click', () => void stopConnection());
+ui.openLog.addEventListener('click', () => { void invoke('open_session_log').catch(e => error(e)); });
 async function refreshUpdateStatus() {
   try {
     const next = await invoke<UpdateStatus | null>('update_status');

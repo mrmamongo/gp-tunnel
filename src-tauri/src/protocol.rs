@@ -120,6 +120,18 @@ pub(crate) fn parse_openconnect_status(text: &str) -> Option<OpenConnectStatus> 
         || lower.contains("unable to connect")
         || lower.contains("connection failed")
         || lower.contains("failed to establish")
+        || lower.contains("failed to obtain")
+        || lower.contains("verify failed")
+        || lower.contains("verification failed")
+        || lower.contains("session terminated")
+        || lower.contains("connection terminated")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("connection refused")
+        || lower.contains("could not resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("fatal error")
+        || lower.contains("fatal:")
     {
         return Some(OpenConnectStatus::Failed);
     }
@@ -291,6 +303,36 @@ mod tests {
                 "Configured as 10.0.0.1, with SSL connected and ESP established"
             ),
             Some(OpenConnectStatus::Connected)
+        );
+        assert_eq!(
+            parse_openconnect_status(
+                "Server certificate verify failed: certificate has expired. Fingerprint: sha256:aa"
+            ),
+            Some(OpenConnectStatus::Failed)
+        );
+        assert_eq!(
+            parse_openconnect_status("Failed to obtain WebVPN cookie."),
+            Some(OpenConnectStatus::Failed)
+        );
+        assert_eq!(
+            parse_openconnect_status("Session terminated by gateway"),
+            Some(OpenConnectStatus::Failed)
+        );
+        assert_eq!(
+            parse_openconnect_status("connect: Network is unreachable"),
+            Some(OpenConnectStatus::Failed)
+        );
+        assert_eq!(
+            parse_openconnect_status("Fatal error: tun0 interface setup failed"),
+            Some(OpenConnectStatus::Failed)
+        );
+        assert_eq!(
+            parse_openconnect_status("Server certificate: CN=gp.example, issued by ACME"),
+            None
+        );
+        assert_eq!(
+            parse_openconnect_status("Connected to 203.0.113.10:443"),
+            None
         );
         assert_eq!(parse_openconnect_status("POST https://portal/"), None);
         assert_eq!(

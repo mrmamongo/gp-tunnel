@@ -1,6 +1,7 @@
 mod credentials;
 mod docker;
 mod protocol;
+mod session_log;
 mod tray;
 mod update;
 
@@ -66,6 +67,7 @@ pub(crate) struct Snapshot {
     portal: String,
     socks_port: u16,
     prompt: Option<Prompt>,
+    has_log: bool,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -78,6 +80,7 @@ impl Default for Snapshot {
             portal: String::new(),
             socks_port: 1080,
             prompt: None,
+            has_log: false,
         }
     }
 }
@@ -87,6 +90,7 @@ struct Runtime {
     cancel: Arc<AtomicBool>,
     responses: Option<Sender<(String, String)>>,
     quitting: bool,
+    last_log_path: Option<std::path::PathBuf>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -96,6 +100,7 @@ impl Default for Runtime {
             cancel: Arc::new(AtomicBool::new(false)),
             responses: None,
             quitting: false,
+            last_log_path: None,
         }
     }
 }
@@ -290,6 +295,7 @@ fn vpn_connect(
         r.snapshot.portal = settings.portal.clone();
         r.snapshot.socks_port = settings.socks_port;
         r.snapshot.prompt = None;
+        r.snapshot.has_log = false;
         (r.operation, r.cancel.clone())
     };
     phase(&app, &state, id, "preparing", "Подготовка подключения…");
@@ -421,21 +427,6 @@ fn stop_session(child: &mut Child, stdin: &mut ChildStdin) -> Result<(), String>
     }
 }
 
-#[cfg(debug_assertions)]
-fn debug_urlencode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
 fn run_session(
     app: &AppHandle,
     state: &AppState,
@@ -465,6 +456,24 @@ fn run_session(
     let (tx, output) = mpsc::channel();
     read_output(child.stdout.take().unwrap(), tx.clone());
     read_output(child.stderr.take().unwrap(), tx);
+    let log_dir = app
+        .path()
+        .app_data_dir()
+        .map(|dir| dir.join("logs"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("gp-relay-logs"));
+    let mut log = session_log::SessionLog::create(
+        &log_dir,
+        &[auth.username.clone(), auth.password.clone()],
+    )
+    .ok();
+    if let Some(l) = log.as_ref() {
+        let path = l.path().to_path_buf();
+        state.inner.lock().unwrap().last_log_path = Some(path);
+        publish(app, state, id, |r| {
+            r.snapshot.has_log = true;
+        });
+    }
+    let mut tail = String::new();
     let mut automatic = AutomaticAuth {
         input: auth,
         username_sent: false,
@@ -488,6 +497,11 @@ fn run_session(
                     stop_session(&mut child, &mut stdin).map_err(|e| (e, true))?;
                     return Err((error, false));
                 }
+                if let Some(l) = log.as_mut() {
+                    l.add_secret(&value);
+                    l.push(&format!("\n--- ответ на запрос {:?} ---\n", prompt.kind));
+                    l.flush_pending();
+                }
                 match prompt.kind {
                     PromptKind::Username => automatic.input.username = value,
                     PromptKind::Password => automatic.input.password = value,
@@ -510,15 +524,22 @@ fn run_session(
                 let mut redacted = text.clone();
                 if !automatic.input.password.is_empty() {
                     redacted = redacted.replace(&automatic.input.password, "••••");
-                    redacted = redacted.replace(&debug_urlencode(&automatic.input.password), "••••");
+                    redacted = redacted.replace(&session_log::urlencode(&automatic.input.password), "••••");
                 }
                 eprintln!("[gp-relay][output] {redacted:?}");
             }
+            if let Some(l) = log.as_mut() {
+                l.push(&text);
+            }
+            push_tail(&mut tail, &text, 8192);
             analysis.push_str(&text);
             read_any = true;
         }
         if read_any {
             last_chunk = Instant::now();
+            if let Some(l) = log.as_mut() {
+                l.flush_pending();
+            }
         }
         if analysis.len() > 32768 {
             analysis = analysis
@@ -586,6 +607,11 @@ fn run_session(
                             stop_session(&mut child, &mut stdin).map_err(|e| (e, true))?;
                             return Err((error, false));
                         }
+                        if let Some(l) = log.as_mut() {
+                            l.add_secret(&value);
+                            l.push(&format!("\n--- авто-ответ на запрос {kind:?} ---\n"));
+                            l.flush_pending();
+                        }
                     } else {
                         #[cfg(debug_assertions)]
                         eprintln!("[gp-relay][prompt-ui] kind={kind:?} last_line={last_line:?}");
@@ -641,21 +667,33 @@ fn run_session(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let mut drained = String::new();
+                drain_output(&output, Duration::from_millis(800), |chunk| {
+                    drained.push_str(&chunk);
+                    push_tail(&mut tail, &chunk, 8192);
+                    if let Some(l) = log.as_mut() {
+                        l.push(&chunk);
+                    }
+                });
+                if parse_openconnect_status(&drained) == Some(OpenConnectStatus::Failed)
+                    && failure.is_none()
+                {
+                    failure = Some("Ошибка авторизации или подключения к VPN".into());
+                }
+                if let Some(l) = log.as_mut() {
+                    l.finish();
+                }
                 if !docker::vpn_stopped().unwrap_or(false) {
                     stop_session(&mut child, &mut stdin).map_err(|e| (e, true))?;
                 }
                 if cancel.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                return if let Some(error) = failure {
-                    Err((error, false))
-                } else if status.success() {
-                    Ok(())
+                let patterns = log.as_ref().map(|l| l.patterns()).unwrap_or(&[]);
+                return if failure.is_some() || !status.success() {
+                    Err((exit_error_message(&tail, failure.as_deref(), patterns), false))
                 } else {
-                    Err((
-                        "OpenConnect завершился с ошибкой. Проверьте хост и данные входа.".into(),
-                        false,
-                    ))
+                    Ok(())
                 };
             }
             Err(_) => {
@@ -669,6 +707,103 @@ fn run_session(
 }
 fn prompt_complete(line: &str) -> bool {
     line.ends_with(':') || line.ends_with('?') || line.ends_with(']')
+}
+
+fn push_tail(tail: &mut String, chunk: &str, max_chars: usize) {
+    tail.push_str(chunk);
+    let count = tail.chars().count();
+    if count > max_chars {
+        let skip = count - max_chars;
+        if let Some((pos, _)) = tail.char_indices().nth(skip) {
+            tail.drain(..pos);
+        }
+    }
+}
+
+fn drain_output(
+    output: &mpsc::Receiver<String>,
+    timeout: Duration,
+    mut on_chunk: impl FnMut(String),
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match output.recv_timeout(remaining) {
+            Ok(chunk) => on_chunk(chunk),
+            Err(_) => break,
+        }
+    }
+}
+
+fn exit_error_message(tail: &str, failure: Option<&str>, patterns: &[String]) -> String {
+    let redacted = session_log::redact(tail, patterns);
+    let detail = redacted
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.to_lowercase().contains("socat"))
+        .last();
+    if let Some(line) = detail {
+        let trimmed = line.trim_end_matches([':', '?']).trim();
+        let bare_prompt = trimmed.len() < 40
+            && (line.ends_with(':') || line.ends_with('?'))
+            && !trimmed.to_lowercase().contains("fail")
+            && !trimmed.to_lowercase().contains("error");
+        if !bare_prompt {
+            return format!(
+                "OpenConnect завершился с ошибкой: {}",
+                line.chars().take(180).collect::<String>()
+            );
+        }
+    }
+    match failure {
+        Some(error) => error.to_string(),
+        None => "OpenConnect завершился с ошибкой. Проверьте хост и данные входа.".into(),
+    }
+}
+
+#[tauri::command]
+fn open_session_log(state: State<'_, AppState>) -> Result<(), String> {
+    let path = state
+        .inner
+        .lock()
+        .unwrap()
+        .last_log_path
+        .clone()
+        .ok_or("Журнал этой сессии ещё не создан")?;
+    if !path.exists() {
+        return Err("Файл журнала не найден".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть Finder: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть папку: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -868,6 +1003,7 @@ pub fn run() {
             vpn_submit_prompt,
             socks_status,
             speed_test,
+            open_session_log,
             update::check_update,
             update::install_update,
             update::update_status,
@@ -980,6 +1116,52 @@ mod tests {
     fn partial_prompts_are_not_submitted() {
         assert!(!prompt_complete("Passwo"));
         assert!(prompt_complete("Password:"));
+    }
+    #[test]
+    fn tail_keeps_last_chars_on_char_boundaries() {
+        let mut tail = String::new();
+        push_tail(&mut tail, "привет мир ", 100);
+        push_tail(&mut tail, "1234567890", 10);
+        assert_eq!(tail, "1234567890", "{tail}");
+        assert_eq!(tail.chars().count(), 10);
+        push_tail(&mut tail, "абвгд", 4);
+        assert_eq!(tail, "бвгд", "{tail}");
+        assert_eq!(tail.chars().count(), 4);
+    }
+    #[test]
+    fn drain_output_collects_chunks_arriving_after_child_exit() {
+        let (tx, rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let sender = thread::spawn(move || {
+            tx.send("Server certificate verify failed: self-signed\n".to_string())
+                .unwrap();
+            thread::sleep(Duration::from_millis(60));
+            tx.send("Connection closed.\n".to_string()).unwrap();
+            drop(tx);
+        });
+        let mut collected = String::new();
+        drain_output(&rx, Duration::from_secs(1), |chunk| collected.push_str(&chunk));
+        sender.join().unwrap();
+        let _ = stop_tx.send(());
+        assert_eq!(
+            collected,
+            "Server certificate verify failed: self-signed\nConnection closed.\n"
+        );
+    }
+    #[test]
+    fn exit_error_message_prefers_real_reason_over_socat_noise_and_redacts_secrets() {
+        let patterns = session_log::build_patterns(&["Secret123".to_string()]);
+        let tail = "POST https://portal/ssl-vpn/login.esp\nLogin failed with Secret123\nsocat[42] W read(7, 0x0, 4096): Input/output error\n";
+        let msg = exit_error_message(tail, Some("Ошибка авторизации или подключения к VPN"), &patterns);
+        assert!(msg.contains("Login failed with ***"), "{msg}");
+        assert!(!msg.contains("Secret123"), "{msg}");
+        assert!(!msg.contains("socat"), "{msg}");
+
+        let empty = exit_error_message("", Some("Ошибка авторизации или подключения к VPN"), &patterns);
+        assert_eq!(empty, "Ошибка авторизации или подключения к VPN");
+
+        let generic = exit_error_message("", None, &[]);
+        assert!(generic.contains("OpenConnect завершился с ошибкой"), "{generic}");
     }
     #[test]
     fn cancellation_wins_over_late_connection_events() {

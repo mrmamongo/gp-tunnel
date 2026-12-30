@@ -218,6 +218,19 @@ test('remembers selected gateway and allows resetting it in info panel', async (
   await expect(page.locator('#reset-gateway')).toBeHidden();
 });
 
+test('shows open-session-log button only on errors with a saved log file', async ({page}) => {
+  await launch(page);
+  await page.evaluate(() => window.__test.set({revision:1,state:'error',message:'OpenConnect завершился с ошибкой: Failed to obtain WebVPN cookie.',active:false,hasLog:false}));
+  await expect(page.locator('#error')).toBeVisible();
+  await expect(page.locator('#open-log')).toBeHidden();
+  await page.evaluate(() => window.__test.set({revision:2,hasLog:true}));
+  await expect(page.locator('#open-log')).toBeVisible();
+  await page.locator('#open-log').click();
+  expect(await page.evaluate(() => window.__test.calls.some(c => c.cmd === 'open_session_log'))).toBe(true);
+  await page.evaluate(() => window.__test.set({revision:3,state:'idle',message:'Не подключён'}));
+  await expect(page.locator('#open-log')).toBeHidden();
+});
+
 test('prefills the next OTP field from memory without persisting codes', async ({page}) => {
   await launch(page);
   await page.evaluate(() => window.__test.set({revision:1,state:'connecting',message:'Ожидается ввод',active:true,prompt:{requestId:'c1',kind:'challenge',message:'Ответ',choices:[]}}));
