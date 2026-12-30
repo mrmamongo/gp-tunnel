@@ -8,6 +8,8 @@ async function launch(page, options = {}) {
     const api = window.__test = { state, calls: [], credential: options.credential ?? null, failLoad: options.failLoad, set(next) {
       Object.assign(state, next);
       for (const id of listeners.get('vpn://status') ?? []) callbacks.get(id)({ event: 'vpn://status', payload: {...state} });
+    }, emit(event, payload) {
+      for (const id of listeners.get(event) ?? []) callbacks.get(id)({ event, payload });
     }};
     if (options.settings) localStorage.setItem('gp-relay.connection-settings.v1', JSON.stringify(options.settings));
     window.__TAURI_INTERNALS__ = {
@@ -21,6 +23,20 @@ async function launch(page, options = {}) {
         if (cmd === 'vpn_disconnect') { api.set({ revision:state.revision+1,state:'idle',message:'Не подключён',active:false,prompt:null }); }
         if (cmd === 'vpn_submit_prompt') { api.set({ revision:state.revision+1,prompt:null }); }
         if (cmd === 'socks_status') return { port:state.socksPort,listening:true };
+        if (cmd === 'update_status') return api.updateStatus ?? null;
+        if (cmd === 'check_update') {
+          const status = { status:'available', version:'0.3.0', notes:null };
+          api.emit('update://status', status);
+          return { version:'0.3.0', notes:null, date:null };
+        }
+        if (cmd === 'install_update') {
+          if (api.failInstall) throw 'Не удалось установить обновление. Попробуйте позже.';
+          return null;
+        }
+        if (cmd === 'speed_test') {
+          if (api.speedError) throw api.speedError;
+          return { latencyMs:410, mbps:100 };
+        }
         return null;
       },
     };
@@ -40,7 +56,7 @@ test('compact form sends configured port and credentials separately, never persi
   await expect(page.locator('#portal')).toHaveCount(0);
   await expect(page.locator('#username')).toBeDisabled();
   const call = await page.evaluate(() => window.__test.calls.find(c => c.cmd === 'vpn_connect'));
-  expect(call.args.settings).toEqual({portal:'gp.domru.ru',socksPort:2080});
+  expect(call.args.settings).toEqual({portal:'gp.domru.ru',socksPort:2080,gateway:null});
   expect(call.args.auth).toEqual({username:'sample-user',password:'sample-secret',rememberPassword:false});
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('sample-secret');
 });
@@ -146,6 +162,33 @@ test('info preserves a pending MFA response and shows the active SOCKS port', as
   expect(await page.evaluate(() => window.__test.calls.some(c => ['vpn_disconnect','vpn_submit_prompt'].includes(c.cmd)))).toBe(false);
 });
 
+test('speed test is available only while connected and clears on disconnect', async ({page}) => {
+  await launch(page);
+  await expect(page.locator('#speed')).toBeHidden();
+  await page.evaluate(() => window.__test.set({revision:1,state:'connected',message:'Подключён',active:true}));
+  await expect(page.locator('#speed')).toBeVisible();
+  await page.locator('#speed-test').click();
+  await expect(page.locator('#speed-result')).toHaveText('Задержка 410 мс · 100.0 Мбит/с');
+  await page.evaluate(() => window.__test.set({revision:2,state:'idle',message:'Не подключён',active:false}));
+  await expect(page.locator('#speed')).toBeHidden();
+  await page.evaluate(() => window.__test.set({revision:3,state:'connected',message:'Подключён',active:true}));
+  await expect(page.locator('#speed-result')).toHaveText('');
+});
+
+test('info panel checks and installs updates', async ({page}) => {
+  await launch(page);
+  await page.getByRole('button',{name:'О приложении',exact:true}).click();
+  await expect(page.locator('#check-update')).toBeVisible();
+  await page.locator('#check-update').click();
+  await expect(page.locator('#update-available')).toHaveText('Доступна версия v0.3.0');
+  await expect(page.locator('#install-update')).toBeVisible();
+  await expect(page.locator('#check-update')).toBeHidden();
+  await page.evaluate(() => { window.__test.failInstall = true; });
+  await page.locator('#install-update').click();
+  await expect(page.locator('#update-result')).toHaveText('Не удалось установить обновление. Попробуйте позже.');
+  await expect(page.locator('#install-update')).toBeEnabled();
+});
+
 for (const theme of ['light','dark']) {
   test(`layout fits the compact panel in ${theme} theme, including long errors`, async ({page},testInfo) => {
     await page.emulateMedia({colorScheme:theme,reducedMotion:'reduce'});
@@ -158,3 +201,30 @@ for (const theme of ['light','dark']) {
     await expect(page.locator('#error')).toBeVisible();
   });
 }
+
+test('remembers selected gateway and allows resetting it in info panel', async ({page}) => {
+  await launch(page);
+  await page.locator('#username').fill('u');
+  await page.locator('#password').fill('p');
+  await page.locator('#connect').click();
+  await page.evaluate(() => window.__test.set({revision:2,state:'connecting',message:'Ожидается ввод',prompt:{requestId:'g1',kind:'gateway',message:'Шлюз',choices:['gp.example','gpm.example']}}));
+  await page.locator('#response').selectOption('gpm.example');
+  await page.locator('#connect').click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('gp-relay.connection-settings.v1')).gateway)).toBe('gpm.example');
+  await page.locator('#show-info').click();
+  await expect(page.locator('#gateway-current')).toHaveText('Авто: gpm.example');
+  await page.locator('#reset-gateway').click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('gp-relay.connection-settings.v1')).gateway)).toBe('');
+  await expect(page.locator('#reset-gateway')).toBeHidden();
+});
+
+test('prefills the next OTP field from memory without persisting codes', async ({page}) => {
+  await launch(page);
+  await page.evaluate(() => window.__test.set({revision:1,state:'connecting',message:'Ожидается ввод',active:true,prompt:{requestId:'c1',kind:'challenge',message:'Ответ',choices:[]}}));
+  await page.locator('#response').fill('123456');
+  await page.locator('#connect').click();
+  await expect(page.locator('#response')).toHaveCount(0);
+  await page.evaluate(() => window.__test.set({revision:2,state:'connecting',message:'Ожидается ввод',active:true,prompt:{requestId:'c2',kind:'challenge',message:'Ответ',choices:[]}}));
+  await expect(page.locator('#response')).toHaveValue('123456');
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('123456');
+});

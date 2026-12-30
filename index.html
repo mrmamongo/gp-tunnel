@@ -24,6 +24,20 @@
           <li>В нужном приложении укажите SOCKS5-прокси:<code id="info-proxy">socks5h://127.0.0.1:1080</code>Включите DNS через прокси, если такая настройка есть.</li>
         </ol>
         <p>«Запомнить пароль» сохраняет его после успешного входа с защитой Windows.</p>
+        <h2>Шлюз</h2>
+        <div class="update-actions">
+          <span id="gateway-current"></span>
+          <button type="button" id="reset-gateway" class="secondary" hidden>Сбросить</button>
+        </div>
+        <h2 id="update-title">Обновление</h2>
+        <section class="update" aria-labelledby="update-title">
+          <p id="update-available" hidden></p>
+          <div class="update-actions">
+            <button type="button" id="check-update" class="secondary">Проверить обновление</button>
+            <button type="button" id="install-update" class="secondary" hidden>Установить и перезапустить</button>
+            <span id="update-result" class="update-result" role="status" aria-live="polite"></span>
+          </div>
+        </section>
         <div class="actions"><button type="button" id="close-info" class="primary">Назад</button></div>
       </section>
       <form id="connection-form" autocomplete="off" novalidate>
@@ -41,6 +55,10 @@
           <button type="button" id="cancel-connection" class="cancel" aria-label="Отменить подключение" title="Отменить подключение" hidden><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m6 6 8 8M14 6l-8 8" /></svg></button>
         </div>
       </form>
+      <section id="speed" class="speed" aria-label="Замер скорости" hidden>
+        <button type="button" id="speed-test" class="secondary">Тест</button>
+        <span id="speed-result" class="speed-result" role="status" aria-live="polite"></span>
+      </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

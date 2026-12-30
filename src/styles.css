@@ -79,6 +79,15 @@ button:focus-visible, input[type="checkbox"]:focus-visible { outline: 2px solid 
 .challenge { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 #challenge-label { overflow-wrap: anywhere; }
 .error { margin: 12px 0 0; color: var(--danger); font-size: .86rem; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
+.secondary { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--field); font-size: .82rem; font-weight: 500; transition: border-color 120ms, background 120ms; }
+.secondary:hover:not(:disabled) { border-color: var(--accent); background: var(--focus); }
+.update { margin-bottom: 4px; }
+.update p { margin: 0 0 8px; }
+.update-actions, .speed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.update-result, .speed-result { min-width: 0; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+.update-result[data-state="error"], .speed-result[data-state="error"] { color: var(--danger); }
+.update-result:empty, .speed-result:empty { display: none; }
+.speed { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } button:active:not(:disabled) { transform: none; } }
 @media (prefers-contrast: more) { :root { --line: var(--muted); } input:disabled { opacity: .85; } }

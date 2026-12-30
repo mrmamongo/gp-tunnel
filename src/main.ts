@@ -6,8 +6,14 @@ import { version } from '../package.json';
 type PromptKind = 'username' | 'password' | 'mfa' | 'challenge' | 'gateway' | 'text';
 interface Prompt { requestId: string; kind: PromptKind; message: string; choices: string[]; }
 interface Snapshot { revision: number; state: string; message: string; active: boolean; cleanupRequired: boolean; portal: string; socksPort: number; prompt: Prompt | null; }
-interface Settings { portal: string; username: string; socksPort: number; }
+interface Settings { portal: string; username: string; socksPort: number; gateway: string; }
 interface Credential { portal?: string | null; username: string; password: string; }
+type UpdateStatus =
+  | { status: 'checking' }
+  | { status: 'available'; version: string; notes?: string | null }
+  | { status: 'none' }
+  | { status: 'error'; message: string };
+interface SpeedTestResult { latencyMs: number; mbps: number; }
 const KEY = 'gp-relay.connection-settings.v1';
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 $('app-version').textContent = version;
@@ -17,6 +23,10 @@ const ui = {
   port: $<HTMLInputElement>('socks-port'), remember: $<HTMLInputElement>('remember'), reveal: $<HTMLButtonElement>('toggle-password'),
   status: $('status'), statusText: $('status-text'), error: $('error'), connect: $<HTMLButtonElement>('connect'),
   challenge: $('challenge'), challengeLabel: $('challenge-label'), responseControl: $('response-control'), cancel: $<HTMLButtonElement>('cancel-connection'),
+  updateAvailable: $('update-available'), checkUpdate: $<HTMLButtonElement>('check-update'),
+  installUpdate: $<HTMLButtonElement>('install-update'), updateResult: $('update-result'),
+  speed: $('speed'), speedTest: $<HTMLButtonElement>('speed-test'), speedResult: $('speed-result'),
+  gatewayCurrent: $('gateway-current'), resetGateway: $<HTMLButtonElement>('reset-gateway'),
 };
 let snapshot: Snapshot = { revision: -1, state: 'idle', message: 'Не подключён', active: false, cleanupRequired: false, portal: '', socksPort: 1080, prompt: null };
 let ready = false;
@@ -26,21 +36,60 @@ let submittedPrompt: string | null = null;
 let infoOpen = false;
 let socksCheck = false;
 let statusCheck = false;
+let updateStatus: UpdateStatus | null = null;
+let updateError = '';
+let installing = false;
+let speedBusy = false;
+let speedRun = 0;
+let speedResult = '';
+let speedError = '';
+let lastOtp = '';
 function readSettings(): Settings {
-  const defaults = { portal: 'gp.domru.ru', username: '', socksPort: 1080 };
+  const defaults = { portal: 'gp.domru.ru', username: '', socksPort: 1080, gateway: '' };
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
     return { portal: typeof saved.portal === 'string' && saved.portal.trim() ? saved.portal.trim() : defaults.portal,
       username: typeof saved.username === 'string' ? saved.username : '',
-      socksPort: Number.isInteger(saved.socksPort) && saved.socksPort > 0 && saved.socksPort <= 65535 ? saved.socksPort : 1080 };
+      socksPort: Number.isInteger(saved.socksPort) && saved.socksPort > 0 && saved.socksPort <= 65535 ? saved.socksPort : 1080,
+      gateway: typeof saved.gateway === 'string' ? saved.gateway : '' };
   } catch { return defaults; }
 }
 function saveSettings() {
-  const next: Settings = { portal: settings.portal, username: ui.username.value.trim(), socksPort: Number(ui.port.value) };
+  const next: Settings = { portal: settings.portal, username: ui.username.value.trim(), socksPort: Number(ui.port.value), gateway: settings.gateway };
   try { localStorage.setItem(KEY, JSON.stringify(next)); } catch { /* still usable for this launch */ }
 }
 function error(message: unknown = '') { ui.error.textContent = String(message); ui.error.hidden = !message; }
+function resetSpeed() {
+  speedRun++;
+  speedBusy = false;
+  speedResult = '';
+  speedError = '';
+}
+function renderUpdate() {
+  const available = updateStatus?.status === 'available' ? updateStatus : null;
+  ui.updateAvailable.hidden = !available;
+  if (available) ui.updateAvailable.textContent = `Доступна версия v${available.version}`;
+  ui.installUpdate.hidden = !available;
+  ui.installUpdate.disabled = installing;
+  ui.installUpdate.textContent = installing ? 'Загрузка обновления…' : 'Установить и перезапустить';
+  ui.checkUpdate.hidden = Boolean(available);
+  ui.checkUpdate.disabled = installing || updateStatus?.status === 'checking';
+  let text = '';
+  let state = '';
+  if (installing && !updateError) text = 'Загрузка обновления…';
+  else if (updateError) { text = updateError; state = 'error'; }
+  else if (updateStatus?.status === 'checking') text = 'Проверка…';
+  else if (updateStatus?.status === 'none') text = 'Установлена актуальная версия';
+  else if (updateStatus?.status === 'error') { text = updateStatus.message; state = 'error'; }
+  ui.updateResult.textContent = text;
+  ui.updateResult.dataset.state = state;
+}
+function renderGateway() {
+  ui.gatewayCurrent.textContent = settings.gateway ? `Авто: ${settings.gateway}` : 'Шлюз запомнится после первого выбора';
+  ui.resetGateway.hidden = !settings.gateway;
+}
 function render() {
+  renderGateway();
   const locked = snapshot.active || snapshot.cleanupRequired;
   ui.settings.disabled = locked || busy || !ready;
   ui.cancel.disabled = busy || !ready || snapshot.state === 'disconnecting';
@@ -65,16 +114,28 @@ function render() {
       control.autocomplete = p.kind === 'mfa' ? 'one-time-code' : 'off';
       control.maxLength = 4096;
       if (p.kind === 'username') control.value = ui.username.value;
+      if ((p.kind === 'mfa' || p.kind === 'challenge') && lastOtp) control.value = lastOtp;
     }
     control.id = 'response'; control.required = true;
     ui.responseControl.replaceChildren(control);
-    if (document.hasFocus() && !infoOpen) control.focus();
+    if (document.hasFocus() && !infoOpen) {
+      control.focus();
+      if (control instanceof HTMLInputElement && (p.kind === 'mfa' || p.kind === 'challenge')) control.select();
+    }
   }
+  ui.speed.hidden = infoOpen || snapshot.state !== 'connected';
+  ui.speedTest.disabled = speedBusy || !ready;
+  ui.speedTest.textContent = speedBusy ? 'Измеряю…' : 'Тест';
+  ui.speedResult.textContent = speedError || speedResult;
+  ui.speedResult.dataset.state = speedError ? 'error' : '';
 }
 function apply(next: Snapshot) {
   if (next.revision < snapshot.revision) return;
   const changed = next.revision !== snapshot.revision;
+  const previousState = snapshot.state;
   snapshot = next;
+  if (next.state !== 'connected' || previousState !== 'connected') resetSpeed();
+  if (next.state === 'connected' && previousState !== 'connected') lastOtp = '';
   if (submittedPrompt !== next.prompt?.requestId) submittedPrompt = null;
   if (changed) error(next.state === 'error' ? next.message : '');
   render();
@@ -106,6 +167,8 @@ async function submitResponse() {
     await invoke('vpn_submit_prompt', { requestId: p.requestId, value });
     if (p.kind === 'username') { ui.username.value = value; saveSettings(); }
     if (p.kind === 'password') ui.password.value = value;
+    if (p.kind === 'mfa' || p.kind === 'challenge') lastOtp = value;
+    if (p.kind === 'gateway') { settings.gateway = value; saveSettings(); }
     input.value = '';
   } catch (e) { error(e); if (submittedPrompt === p.requestId) submittedPrompt = null; render(); }
 }
@@ -124,14 +187,57 @@ ui.form.addEventListener('submit', async event => {
   }
   if (!ui.form.reportValidity()) return;
   busy = true; render(); error(); saveSettings();
+  lastOtp = '';
   try {
-    await invoke('vpn_connect', { settings: { portal: settings.portal, socksPort: Number(ui.port.value) },
+    await invoke('vpn_connect', { settings: { portal: settings.portal, socksPort: Number(ui.port.value), gateway: settings.gateway || null },
       auth: { username: ui.username.value.trim(), password: ui.password.value, rememberPassword: ui.remember.checked } });
     await refresh();
   } catch (e) { error(e); }
   finally { busy = false; render(); }
 });
 ui.cancel.addEventListener('click', () => void stopConnection());
+async function refreshUpdateStatus() {
+  try {
+    const next = await invoke<UpdateStatus | null>('update_status');
+    if (next) { updateStatus = next; renderUpdate(); }
+  } catch { /* update check is optional */ }
+}
+ui.checkUpdate.addEventListener('click', async () => {
+  if (installing || updateStatus?.status === 'checking') return;
+  updateError = '';
+  updateStatus = { status: 'checking' };
+  renderUpdate();
+  try { await invoke('check_update'); }
+  catch (e) {
+    if (updateStatus?.status === 'checking') updateStatus = { status: 'error', message: typeof e === 'string' && e ? e : 'Не удалось проверить обновление. Проверьте подключение и повторите позже.' };
+  }
+  renderUpdate();
+});
+ui.installUpdate.addEventListener('click', async () => {
+  if (installing) return;
+  installing = true; updateError = ''; renderUpdate();
+  try { await invoke('install_update'); }
+  catch (e) {
+    installing = false;
+    updateError = typeof e === 'string' && e ? e : 'Не удалось установить обновление. Попробуйте позже.';
+    renderUpdate();
+  }
+});
+ui.speedTest.addEventListener('click', async () => {
+  if (!ready || speedBusy || snapshot.state !== 'connected') return;
+  const run = ++speedRun;
+  speedBusy = true; speedResult = ''; speedError = ''; render();
+  try {
+    const result = await invoke<SpeedTestResult>('speed_test');
+    if (run !== speedRun || snapshot.state !== 'connected') return;
+    speedResult = `Задержка ${Math.round(result.latencyMs)} мс · ${Number(result.mbps).toFixed(1)} Мбит/с`;
+  } catch (e) {
+    if (run !== speedRun || snapshot.state !== 'connected') return;
+    speedError = typeof e === 'string' && e ? e : 'Не удалось выполнить замер. Проверьте подключение.';
+  } finally {
+    if (run === speedRun) { speedBusy = false; render(); }
+  }
+});
 ui.responseControl.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); void submitResponse(); } });
 ui.reveal.addEventListener('click', () => {
   const show = ui.password.type === 'password'; ui.password.type = show ? 'text' : 'password';
@@ -148,6 +254,8 @@ function toggleInfo(open: boolean) {
   $('show-info').setAttribute('aria-expanded', String(open));
   const port = snapshot.active ? snapshot.socksPort : Number(ui.port.value);
   $('info-proxy').textContent = `socks5h://127.0.0.1:${Number.isInteger(port) && port > 0 && port <= 65535 ? port : 1080}`;
+  render();
+  if (open) void refreshUpdateStatus();
   window.scrollTo(0, 0);
   (open ? $('info-title') : snapshot.prompt ? $('response') : $('show-info'))?.focus({preventScroll: true});
 }
@@ -158,6 +266,7 @@ window.addEventListener('keydown', event => { if (event.key === 'Escape') { even
 window.addEventListener('focus', () => { void refresh(); });
 window.addEventListener('blur', () => { ui.password.type = 'password'; ui.reveal.setAttribute('aria-pressed','false'); ui.reveal.setAttribute('aria-label','Показать пароль'); });
 const settings = readSettings();
+ui.resetGateway.addEventListener('click', () => { settings.gateway = ''; saveSettings(); renderGateway(); });
 ui.username.value = settings.username; ui.port.value = String(settings.socksPort);
 let lastHeight = 0;
 const observer = new ResizeObserver(() => {
@@ -168,8 +277,13 @@ observer.observe(ui.panel);
 async function setup() {
   try {
     await listen<Snapshot>('vpn://status', ({payload}) => apply(payload));
+    await listen<UpdateStatus>('update://status', ({payload}) => {
+      if (payload.status === 'available') updateError = '';
+      updateStatus = payload;
+      renderUpdate();
+    });
     await listen('panel://shown', () => {
-      void refresh(); void checkSocks().catch(() => {});
+      void refresh(); void checkSocks().catch(() => {}); void refreshUpdateStatus();
       const target = infoOpen ? $('info-title') : snapshot.prompt ? $('response') : ui.username.value ? ui.password.value ? ui.connect : ui.password : ui.username;
       if (document.hasFocus()) target?.focus();
     });
@@ -183,10 +297,12 @@ async function setup() {
     } catch (e) { credentialError = e; }
     ready = true;
     await refresh();
+    void refreshUpdateStatus();
     if (credentialError) error('Не удалось прочитать сохранённый пароль. Введите его заново.');
     await invoke('panel_resize', { height: Math.ceil(ui.panel.getBoundingClientRect().height) });
   } catch (e) { error(e); }
   render();
+  renderUpdate();
 }
 void setup();
 window.setInterval(() => { if (document.hasFocus()) { void refresh(); void checkSocks().catch(() => {}); } }, 2000);

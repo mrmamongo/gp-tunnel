@@ -2,6 +2,7 @@ mod credentials;
 mod docker;
 mod protocol;
 mod tray;
+mod update;
 
 use protocol::{
     decode_utf8_chunk, detect_interactive_prompt, disconnect_bytes, parse_gateway_choices,
@@ -26,6 +27,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub struct ConnectionConfig {
     portal: String,
     socks_port: u16,
+    #[serde(default)]
+    gateway: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,14 +119,83 @@ pub struct AppState {
     inner: Arc<Mutex<Runtime>>,
 }
 
+pub(crate) fn notify(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn prompt_title(kind: &PromptKind) -> &'static str {
+    match kind {
+        PromptKind::Username => "Логин",
+        PromptKind::Password => "Пароль",
+        PromptKind::Mfa => "Одноразовый код",
+        PromptKind::Challenge | PromptKind::Text => "Ответ сервера",
+        PromptKind::Gateway => "Шлюз",
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Notice {
+    Connected,
+    Error(String),
+    Prompt(&'static str),
+}
+
+fn transition_notice(previous: &Snapshot, next: &Snapshot, hidden: bool) -> Option<Notice> {
+    if next.state == "connected" && previous.state != "connected" {
+        return hidden.then_some(Notice::Connected);
+    }
+    if next.state == "idle" && previous.state == "connected" {
+        return Some(Notice::Error("VPN отключился".into()));
+    }
+    if next.state == "error" && previous.state != "error" {
+        let unexpected = previous.state == "connected"
+            || (previous.active && previous.state != "disconnecting");
+        if !unexpected {
+            return None;
+        }
+        let body = if previous.state == "connected" {
+            format!("VPN отключился: {}", next.message)
+        } else {
+            format!("Не удалось подключиться: {}", next.message)
+        };
+        return Some(Notice::Error(body));
+    }
+    if let Some(prompt) = next.prompt.as_ref() {
+        let fresh = previous.prompt.as_ref().map(|p| p.request_id.as_str())
+            != Some(prompt.request_id.as_str());
+        if fresh && hidden {
+            return Some(Notice::Prompt(prompt_title(&prompt.kind)));
+        }
+    }
+    None
+}
+
+fn notify_transition(app: &AppHandle, previous: &Snapshot, next: &Snapshot) {
+    let hidden = !app
+        .get_webview_window("main")
+        .map(|window| window.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    match transition_notice(previous, next, hidden) {
+        Some(Notice::Connected) => notify(app, "GP Relay", "VPN подключён"),
+        Some(Notice::Error(body)) => notify(app, "GP Relay", &body),
+        Some(Notice::Prompt(title)) => {
+            notify(app, "GP Relay", &format!("Требуется ввод: {title}"))
+        }
+        None => {}
+    }
+}
+
 fn publish(app: &AppHandle, state: &AppState, id: u64, edit: impl FnOnce(&mut Runtime)) {
     let mut runtime = state.inner.lock().unwrap();
+    let previous = runtime.snapshot.clone();
     let Some(snapshot) = runtime.update(id, edit) else {
         return;
     };
-    let _ = app.emit("vpn://status", snapshot);
+    let _ = app.emit("vpn://status", snapshot.clone());
     drop(runtime);
     tray::refresh(app);
+    notify_transition(app, &previous, &snapshot);
 }
 fn phase(app: &AppHandle, state: &AppState, id: u64, name: &str, message: &str) {
     publish(app, state, id, |r| {
@@ -261,6 +333,7 @@ struct AutomaticAuth {
     username_sent: bool,
     password_sent: bool,
     gateway_started: bool,
+    gateway: Option<String>,
 }
 impl AutomaticAuth {
     fn begin_gateway(&mut self) {
@@ -271,6 +344,14 @@ impl AutomaticAuth {
             self.username_sent = false;
             self.password_sent = false;
         }
+    }
+    fn take_gateway(&mut self, choices: &[String]) -> Option<String> {
+        let saved = self.gateway.clone()?;
+        if !choices.contains(&saved) {
+            return None;
+        }
+        self.begin_gateway();
+        Some(saved)
     }
     fn take(&mut self, kind: &PromptKind) -> Option<String> {
         match kind {
@@ -340,6 +421,21 @@ fn stop_session(child: &mut Child, stdin: &mut ChildStdin) -> Result<(), String>
     }
 }
 
+#[cfg(debug_assertions)]
+fn debug_urlencode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 fn run_session(
     app: &AppHandle,
     state: &AppState,
@@ -349,9 +445,14 @@ fn run_session(
     cancel: &AtomicBool,
     responses: Receiver<(String, String)>,
 ) -> Result<(), (String, bool)> {
+    let dump_flag = if cfg!(debug_assertions) {
+        "--dump-http-traffic "
+    } else {
+        ""
+    };
     let exec = format!(
-        "EXEC:\"openconnect --protocol=gp {}\",pty,stderr,setsid,ctty,sigint,sane,echo=0",
-        settings.portal
+        "EXEC:\"openconnect --protocol=gp {}{}\",pty,stderr,setsid,ctty,sigint,sane,echo=0",
+        dump_flag, settings.portal
     );
     let mut child = docker::command()
         .args(["exec", "-i", docker::CONTAINER, "socat", "-", &exec])
@@ -369,6 +470,7 @@ fn run_session(
         username_sent: false,
         password_sent: false,
         gateway_started: false,
+        gateway: settings.gateway.clone(),
     };
     let mut analysis = String::new();
     let mut last_chunk = Instant::now();
@@ -403,6 +505,15 @@ fn run_session(
         }
         let mut read_any = false;
         while let Ok(text) = output.try_recv() {
+            #[cfg(debug_assertions)]
+            {
+                let mut redacted = text.clone();
+                if !automatic.input.password.is_empty() {
+                    redacted = redacted.replace(&automatic.input.password, "••••");
+                    redacted = redacted.replace(&debug_urlencode(&automatic.input.password), "••••");
+                }
+                eprintln!("[gp-relay][output] {redacted:?}");
+            }
             analysis.push_str(&text);
             read_any = true;
         }
@@ -458,12 +569,26 @@ fn run_session(
                 .trim();
             if !connected && pending.is_none() && prompt_complete(last_line) {
                 if let Some(kind) = detect_interactive_prompt(&analysis) {
-                    if let Some(value) = automatic.take(&kind) {
+                    let choices = if kind == PromptKind::Gateway {
+                        parse_gateway_choices(last_line).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let auto_value = match automatic.take(&kind) {
+                        Some(value) => Some(value),
+                        None if kind == PromptKind::Gateway => automatic.take_gateway(&choices),
+                        None => None,
+                    };
+                    if let Some(value) = auto_value {
+                        #[cfg(debug_assertions)]
+                        eprintln!("[gp-relay][auto] kind={kind:?} last_line={last_line:?}");
                         if let Err(error) = write_response(&mut stdin, &value) {
                             stop_session(&mut child, &mut stdin).map_err(|e| (e, true))?;
                             return Err((error, false));
                         }
                     } else {
+                        #[cfg(debug_assertions)]
+                        eprintln!("[gp-relay][prompt-ui] kind={kind:?} last_line={last_line:?}");
                         prompt_number += 1;
                         let message = match kind {
                             PromptKind::Username => "Повторите логин",
@@ -472,11 +597,6 @@ fn run_session(
                             PromptKind::Challenge => "Ответ на запрос сервера",
                             PromptKind::Gateway => "Шлюз",
                             PromptKind::Text => "Ответ сервера",
-                        };
-                        let choices = if kind == PromptKind::Gateway {
-                            parse_gateway_choices(last_line).unwrap_or_default()
-                        } else {
-                            Vec::new()
                         };
                         // Only generic server challenges are shown; redact credentials from them.
                         let message = if matches!(kind, PromptKind::Text | PromptKind::Challenge) {
@@ -647,6 +767,81 @@ async fn socks_status(state: State<'_, AppState>) -> Result<SocksStatus, String>
     .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpeedTestResult {
+    latency_ms: u64,
+    mbps: f64,
+}
+const SPEED_TEST_ERROR: &str = "Не удалось выполнить замер. Проверьте подключение.";
+fn parse_speed_test(stdout: &str) -> Result<SpeedTestResult, String> {
+    let fields: Vec<&str> = stdout.split_whitespace().collect();
+    let [time, speed, size] = fields.as_slice() else {
+        return Err(SPEED_TEST_ERROR.into());
+    };
+    let parse = |value: &str| {
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let (Some(time), Some(speed), Some(size)) = (parse(time), parse(speed), parse(size)) else {
+        return Err(SPEED_TEST_ERROR.into());
+    };
+    if size <= 0.0 {
+        return Err(SPEED_TEST_ERROR.into());
+    }
+    let mbps = (speed * 8.0 / 1_000_000.0 * 10.0).round() / 10.0;
+    Ok(SpeedTestResult {
+        latency_ms: (time * 1000.0).round() as u64,
+        mbps,
+    })
+}
+fn run_speed_test() -> Result<SpeedTestResult, String> {
+    let output = docker::run(
+        &[
+            "exec",
+            docker::CONTAINER,
+            "curl",
+            "-x",
+            "socks5h://127.0.0.1:1080",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "--max-time",
+            "15",
+            "-w",
+            "%{time_starttransfer} %{speed_download} %{size_download}",
+            "https://speed.cloudflare.com/__down?bytes=5000000",
+        ],
+        None,
+        &AtomicBool::new(false),
+        Duration::from_secs(25),
+    )?;
+    if !output.status.success() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[gp-relay][speed] curl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+        return Err(SPEED_TEST_ERROR.into());
+    }
+    parse_speed_test(&String::from_utf8_lossy(&output.stdout))
+}
+#[tauri::command]
+async fn speed_test(state: State<'_, AppState>) -> Result<SpeedTestResult, String> {
+    let connected = state.inner.lock().unwrap().snapshot.state == "connected";
+    if !connected {
+        return Err("VPN не подключён. Сначала подключитесь.".into());
+    }
+    tauri::async_runtime::spawn_blocking(run_speed_test)
+        .await
+        .map_err(|_| SPEED_TEST_ERROR.to_string())?
+}
+
 pub fn run() {
     #[cfg(debug_assertions)]
     eprintln!("GP Relay: initializing");
@@ -654,12 +849,16 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show(app);
         }))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
+        .manage(update::UpdateState::default())
         .manage(tray::PanelState::default())
         .setup(|app| {
             #[cfg(debug_assertions)]
             eprintln!("GP Relay: creating tray");
             tray::setup(app.handle())?;
+            update::spawn_background_checks(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -668,6 +867,10 @@ pub fn run() {
             vpn_status,
             vpn_submit_prompt,
             socks_status,
+            speed_test,
+            update::check_update,
+            update::install_update,
+            update::update_status,
             credentials::credential_load,
             credentials::credential_delete,
             tray::panel_hide,
@@ -709,6 +912,7 @@ mod tests {
             username_sent: false,
             password_sent: false,
             gateway_started: false,
+            gateway: None,
         };
         assert_eq!(auth.take(&PromptKind::Username).as_deref(), Some("u"));
         assert!(auth.take(&PromptKind::Username).is_none());
@@ -725,6 +929,29 @@ mod tests {
         assert!(auth.take(&PromptKind::Password).is_none());
     }
     #[test]
+    fn gateway_autoselect_uses_saved_choice_only_from_offered_list() {
+        let mut auth = AutomaticAuth {
+            input: AuthInput {
+                username: "u".into(),
+                password: "p".into(),
+                remember_password: false,
+            },
+            username_sent: true,
+            password_sent: true,
+            gateway_started: false,
+            gateway: Some("gpm.example".into()),
+        };
+        let choices = vec!["gp.example".to_string(), "gpm.example".to_string()];
+        assert_eq!(auth.take_gateway(&choices).as_deref(), Some("gpm.example"));
+        assert!(auth.gateway_started);
+        assert_eq!(auth.take(&PromptKind::Password).as_deref(), Some("p"));
+        auth.gateway_started = false;
+        auth.password_sent = true;
+        let other = vec!["gp.example".to_string()];
+        assert!(auth.take_gateway(&other).is_none());
+        assert!(!auth.gateway_started);
+    }
+    #[test]
     fn config_rejects_zero_port_and_options() {
         for (portal, port, valid) in [
             ("gp.domru.ru", 1080, true),
@@ -736,7 +963,8 @@ mod tests {
             assert_eq!(
                 validate_config(&ConnectionConfig {
                     portal: portal.into(),
-                    socks_port: port
+                    socks_port: port,
+                    gateway: None,
                 })
                 .is_ok(),
                 valid
@@ -776,5 +1004,115 @@ mod tests {
             .is_none());
         assert_eq!(runtime.snapshot.state, "idle");
         assert_eq!(runtime.snapshot.revision, 0);
+    }
+    #[test]
+    fn speed_test_parses_curl_metrics() {
+        let result = parse_speed_test("0.412000 12500000 5000000\n").unwrap();
+        assert_eq!(
+            result,
+            SpeedTestResult {
+                latency_ms: 412,
+                mbps: 100.0
+            }
+        );
+        let result = parse_speed_test("0.4126 1234567 5000000").unwrap();
+        assert_eq!(result.latency_ms, 413);
+        assert_eq!(result.mbps, 9.9);
+    }
+    #[test]
+    fn speed_test_rejects_garbage_and_empty_downloads() {
+        for output in [
+            "",
+            "garbage",
+            "0.4 1000",
+            "0.4 1000 5 extra",
+            "NaN 1000 5000000",
+            "-1 1000 5000000",
+            "0.4 1000 0",
+            "0.4 1000 -5",
+        ] {
+            assert!(parse_speed_test(output).is_err(), "{output:?}");
+        }
+    }
+    fn snapshot(state: &str, active: bool, prompt: Option<&str>) -> Snapshot {
+        Snapshot {
+            state: state.into(),
+            active,
+            prompt: prompt.map(|id| Prompt {
+                request_id: id.into(),
+                kind: PromptKind::Mfa,
+                message: "Одноразовый код".into(),
+                choices: Vec::new(),
+            }),
+            ..Snapshot::default()
+        }
+    }
+    #[test]
+    fn connected_notifies_only_when_panel_is_hidden() {
+        let next = snapshot("connected", true, None);
+        assert_eq!(
+            transition_notice(&snapshot("connecting", true, None), &next, true),
+            Some(Notice::Connected)
+        );
+        assert_eq!(
+            transition_notice(&snapshot("connecting", true, None), &next, false),
+            None
+        );
+        assert_eq!(
+            transition_notice(&snapshot("connected", true, None), &next, true),
+            None
+        );
+    }
+    #[test]
+    fn unexpected_disconnect_always_notifies_but_user_cancel_does_not() {
+        let mut failed = Snapshot::default();
+        failed.state = "error".into();
+        failed.message = "OpenConnect завершился".into();
+        assert_eq!(
+            transition_notice(&snapshot("connected", true, None), &failed, false),
+            Some(Notice::Error(
+                "VPN отключился: OpenConnect завершился".into()
+            ))
+        );
+        assert_eq!(
+            transition_notice(&snapshot("disconnecting", true, None), &failed, true),
+            None
+        );
+        assert_eq!(
+            transition_notice(&snapshot("error", false, None), &failed, true),
+            None
+        );
+        assert_eq!(
+            transition_notice(
+                &snapshot("connected", true, None),
+                &snapshot("idle", false, None),
+                false
+            ),
+            Some(Notice::Error("VPN отключился".into()))
+        );
+        assert_eq!(
+            transition_notice(
+                &snapshot("disconnecting", true, None),
+                &snapshot("idle", false, None),
+                false
+            ),
+            None
+        );
+    }
+    #[test]
+    fn new_prompt_notifies_only_when_hidden() {
+        let prompt = snapshot("connecting", true, Some("1-1"));
+        assert_eq!(
+            transition_notice(&snapshot("connecting", true, None), &prompt, true),
+            Some(Notice::Prompt("Одноразовый код"))
+        );
+        assert_eq!(
+            transition_notice(&snapshot("connecting", true, None), &prompt, false),
+            None
+        );
+        assert_eq!(
+            transition_notice(&prompt, &prompt, true),
+            None
+        );
     }
 }

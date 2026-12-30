@@ -40,7 +40,8 @@ jobs:
       - name: Build Tauri (NSIS installer)
         run: pnpm tauri build --bundles nsis
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ""
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
       - name: Test Rust backend
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
@@ -62,6 +63,7 @@ jobs:
           name: gp-relay-windows-x64-${{ github.sha }}
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.exe.sig
             packages/*.zip
           retention-days: 30
           if-no-files-found: error
@@ -85,11 +87,23 @@ jobs:
           mkdir -p release
           version="${GITHUB_REF_NAME}"
           setup=$(find dist -name '*setup.exe' | head -1)
+          signature_file=$(find dist -name '*setup.exe.sig' | head -1)
           portable=$(find dist -name '*.zip' | head -1)
           test -n "$setup" || { echo "installer not found"; exit 1; }
+          test -n "$signature_file" || { echo "updater signature not found"; exit 1; }
           test -n "$portable" || { echo "portable kit not found"; exit 1; }
           cp "$setup" "release/GP-Relay-Setup-${version}.exe"
           cp "$portable" "release/GP-Relay-Portable-${version}.zip"
+          signature=$(tr -d '\r\n' < "$signature_file")
+          pub_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${version}/GP-Relay-Setup-${version}.exe"
+          jq -n \
+            --arg version "${version#v}" \
+            --arg pub_date "$pub_date" \
+            --arg signature "$signature" \
+            --arg url "$url" \
+            '{version: $version, notes: "", pub_date: $pub_date, platforms: {"windows-x86_64": {signature: $signature, url: $url}}}' \
+            > release/latest.json
           ls -la release
 
       - name: Publish GitHub Release

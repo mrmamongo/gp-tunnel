@@ -1,10 +1,10 @@
 {
   "name": "globalprotect-remote-gui",
   "private": true,
-  "version": "0.2.5",
+  "version": "1.0.0-rc1",
   "type": "module",
   "scripts": {
-    "dev": "vite --port 1420 --strictPort",
+    "dev": "vite --port 1420 --strictPort --host 127.0.0.1",
     "build": "tsc && vite build",
     "test:ui": "pnpm build && playwright test",
     "tauri": "tauri"
