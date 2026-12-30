@@ -29,6 +29,11 @@
           <span id="gateway-current"></span>
           <button type="button" id="reset-gateway" class="secondary" hidden>Сбросить</button>
         </div>
+        <h2>Портал и клиент</h2>
+        <div class="connection-advanced">
+          <label class="field"><span>Портал или шлюз</span><input id="portal" type="text" maxlength="255" spellcheck="false" autocapitalize="none" autocomplete="off" /></label>
+          <label class="field"><span>Клиент</span><select id="client-os"><option value="">Linux (по умолчанию)</option><option value="win">Windows</option><option value="mac-intel">macOS</option></select></label>
+        </div>
         <h2 id="update-title">Обновление</h2>
         <section class="update" aria-labelledby="update-title">
           <p id="update-available" hidden></p>

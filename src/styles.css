@@ -80,6 +80,7 @@ button:focus-visible, input[type="checkbox"]:focus-visible { outline: 2px solid 
 #challenge-label { overflow-wrap: anywhere; }
 .error { margin: 12px 0 0; color: var(--danger); font-size: .86rem; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
 .open-log { margin-top: 8px; }
+.connection-advanced { display: grid; gap: 10px; }
 .secondary { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--field); font-size: .82rem; font-weight: 500; transition: border-color 120ms, background 120ms; }
 .secondary:hover:not(:disabled) { border-color: var(--accent); background: var(--focus); }
 .update { margin-bottom: 4px; }

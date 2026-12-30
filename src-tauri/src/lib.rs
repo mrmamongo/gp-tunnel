@@ -30,6 +30,8 @@ pub struct ConnectionConfig {
     socks_port: u16,
     #[serde(default)]
     gateway: Option<String>,
+    #[serde(default)]
+    client_os: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,7 +260,25 @@ fn validate_config(config: &ConnectionConfig) -> Result<(), String> {
     if config.socks_port == 0 {
         return Err("Порт должен быть от 1 до 65535".into());
     }
+    if let Some(os) = config.client_os.as_deref() {
+        if !matches!(os, "win" | "mac-intel" | "linux") {
+            return Err("Неподдерживаемая клиентская ОС".into());
+        }
+    }
     Ok(())
+}
+
+fn openconnect_args(portal: &str, client_os: Option<&str>, dump: bool) -> String {
+    let mut args = String::from("openconnect --protocol=gp");
+    if dump {
+        args.push_str(" --dump-http-traffic");
+    }
+    if let Some(os) = client_os {
+        args.push_str(&format!(" --os={os}"));
+    }
+    args.push(' ');
+    args.push_str(portal);
+    args
 }
 fn write_response(stdin: &mut ChildStdin, value: &str) -> Result<(), String> {
     validate_response(value)?;
@@ -436,14 +456,13 @@ fn run_session(
     cancel: &AtomicBool,
     responses: Receiver<(String, String)>,
 ) -> Result<(), (String, bool)> {
-    let dump_flag = if cfg!(debug_assertions) {
-        "--dump-http-traffic "
-    } else {
-        ""
-    };
     let exec = format!(
-        "EXEC:\"openconnect --protocol=gp {}{}\",pty,stderr,setsid,ctty,sigint,sane,echo=0",
-        dump_flag, settings.portal
+        "EXEC:\"{}\",pty,stderr,setsid,ctty,sigint,sane,echo=0",
+        openconnect_args(
+            &settings.portal,
+            settings.client_os.as_deref(),
+            cfg!(debug_assertions),
+        )
     );
     let mut child = docker::command()
         .args(["exec", "-i", docker::CONTAINER, "socat", "-", &exec])
@@ -739,6 +758,9 @@ fn drain_output(
 }
 
 fn exit_error_message(tail: &str, failure: Option<&str>, patterns: &[String]) -> String {
+    if protocol::portal_has_no_gateways(tail) {
+        return "Портал принял логин и код, но не выдал конфигурацию VPN для этой учётной записи. Проверьте доступ у администратора VPN, зайдите в веб-портал или укажите шлюз вручную в разделе «О приложении».".into();
+    }
     let redacted = session_log::redact(tail, patterns);
     let detail = redacted
         .lines()
@@ -1101,11 +1123,47 @@ mod tests {
                     portal: portal.into(),
                     socks_port: port,
                     gateway: None,
+                    client_os: None,
                 })
                 .is_ok(),
                 valid
             );
         }
+    }
+    #[test]
+    fn config_accepts_only_known_client_os_values() {
+        for (client_os, valid) in [
+            (None, true),
+            (Some("win"), true),
+            (Some("mac-intel"), true),
+            (Some("linux"), true),
+            (Some("win; whoami"), false),
+            (Some("--help"), false),
+            (Some("windows"), false),
+        ] {
+            let config = ConnectionConfig {
+                portal: "gp.domru.ru".into(),
+                socks_port: 1080,
+                gateway: None,
+                client_os: client_os.map(str::to_string),
+            };
+            assert_eq!(validate_config(&config).is_ok(), valid, "{client_os:?}");
+        }
+    }
+    #[test]
+    fn openconnect_args_put_flags_before_validated_host() {
+        assert_eq!(
+            openconnect_args("gp.domru.ru", None, false),
+            "openconnect --protocol=gp gp.domru.ru"
+        );
+        assert_eq!(
+            openconnect_args("gpm.domru.ru", Some("win"), false),
+            "openconnect --protocol=gp --os=win gpm.domru.ru"
+        );
+        assert_eq!(
+            openconnect_args("gp.domru.ru", Some("mac-intel"), true),
+            "openconnect --protocol=gp --dump-http-traffic --os=mac-intel gp.domru.ru"
+        );
     }
     #[test]
     fn responses_cannot_inject_a_second_line() {
@@ -1131,7 +1189,6 @@ mod tests {
     #[test]
     fn drain_output_collects_chunks_arriving_after_child_exit() {
         let (tx, rx) = mpsc::channel();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let sender = thread::spawn(move || {
             tx.send("Server certificate verify failed: self-signed\n".to_string())
                 .unwrap();
@@ -1142,7 +1199,6 @@ mod tests {
         let mut collected = String::new();
         drain_output(&rx, Duration::from_secs(1), |chunk| collected.push_str(&chunk));
         sender.join().unwrap();
-        let _ = stop_tx.send(());
         assert_eq!(
             collected,
             "Server certificate verify failed: self-signed\nConnection closed.\n"
@@ -1162,6 +1218,14 @@ mod tests {
 
         let generic = exit_error_message("", None, &[]);
         assert!(generic.contains("OpenConnect завершился с ошибкой"), "{generic}");
+    }
+    #[test]
+    fn exit_error_message_explains_missing_portal_configuration() {
+        let tail = "POST https://gp.domru.ru/global-protect/getconfig.esp\n<has-config>no</has-config>\nGlobalProtect portal configuration lists no gateway servers.\nFailed to parse XML server response\nFailed to complete authentication\n";
+        let msg = exit_error_message(tail, Some("Ошибка авторизации или подключения к VPN"), &[]);
+        assert!(msg.contains("не выдал конфигурацию"), "{msg}");
+        assert!(msg.contains("администратора"), "{msg}");
+        assert!(!msg.contains("Failed to complete authentication"), "{msg}");
     }
     #[test]
     fn cancellation_wins_over_late_connection_events() {

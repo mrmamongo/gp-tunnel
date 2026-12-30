@@ -53,10 +53,11 @@ test('compact form sends configured port and credentials separately, never persi
   await page.locator('#socks-port').fill('2080');
   await page.locator('#connect').click();
   await expect(page.locator('#connect')).toHaveText('Отменить');
-  await expect(page.locator('#portal')).toHaveCount(0);
+  await expect(page.locator('#connection-form #portal')).toHaveCount(0);
+  await expect(page.locator('#portal')).toBeHidden();
   await expect(page.locator('#username')).toBeDisabled();
   const call = await page.evaluate(() => window.__test.calls.find(c => c.cmd === 'vpn_connect'));
-  expect(call.args.settings).toEqual({portal:'gp.domru.ru',socksPort:2080,gateway:null});
+  expect(call.args.settings).toEqual({portal:'gp.domru.ru',socksPort:2080,gateway:null,clientOs:null});
   expect(call.args.auth).toEqual({username:'sample-user',password:'sample-secret',rememberPassword:false});
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('sample-secret');
 });
@@ -113,7 +114,7 @@ test('preserves the configured portal without a host field, migrates legacy cred
   await expect(page.locator('#socks-port')).toHaveValue('1080');
   await page.locator('#remember').uncheck();
   expect(await page.evaluate(() => window.__test.calls.some(c => c.cmd === 'credential_delete'))).toBe(true);
-  await expect(page.locator('#portal')).toHaveCount(0);
+  await expect(page.locator('#connection-form #portal')).toHaveCount(0);
   await page.locator('#connect').click();
   expect(await page.evaluate(() => window.__test.calls.find(c => c.cmd === 'vpn_connect').args.settings.portal)).toBe('vpn.example');
 });
@@ -229,6 +230,57 @@ test('shows open-session-log button only on errors with a saved log file', async
   expect(await page.evaluate(() => window.__test.calls.some(c => c.cmd === 'open_session_log'))).toBe(true);
   await page.evaluate(() => window.__test.set({revision:3,state:'idle',message:'Не подключён'}));
   await expect(page.locator('#open-log')).toBeHidden();
+});
+
+test('info panel edits portal and client OS and sends them on connect', async ({page}) => {
+  await launch(page);
+  await page.locator('#show-info').click();
+  await expect(page.locator('#portal')).toHaveValue('gp.domru.ru');
+  await expect(page.locator('#client-os')).toHaveValue('');
+  await page.locator('#portal').fill('gpm.domru.ru');
+  await page.locator('#client-os').selectOption('win');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(340);
+  await page.locator('#close-info').click();
+  await page.locator('#username').fill('u');
+  await page.locator('#password').fill('p');
+  await page.locator('#connect').click();
+  const call = await page.evaluate(() => window.__test.calls.find(c => c.cmd === 'vpn_connect'));
+  expect(call.args.settings).toEqual({portal:'gpm.domru.ru',socksPort:1080,gateway:null,clientOs:'win'});
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('gp-relay.connection-settings.v1')))).toMatchObject({portal:'gpm.domru.ru',clientOs:'win'});
+});
+
+test('empty portal falls back to the default host on connect', async ({page}) => {
+  await launch(page);
+  await page.locator('#show-info').click();
+  await page.locator('#portal').fill('');
+  await page.locator('#close-info').click();
+  await page.locator('#username').fill('u');
+  await page.locator('#password').fill('p');
+  await page.locator('#connect').click();
+  const call = await page.evaluate(() => window.__test.calls.find(c => c.cmd === 'vpn_connect'));
+  expect(call.args.settings.portal).toBe('gp.domru.ru');
+});
+
+test('rejects portal values that are not plain host tokens', async ({page}) => {
+  await launch(page);
+  await page.locator('#show-info').click();
+  await page.locator('#portal').fill('gp.domru.ru; rm -rf /');
+  await page.locator('#close-info').click();
+  await page.locator('#username').fill('u');
+  await page.locator('#password').fill('p');
+  await page.locator('#connect').click();
+  await expect(page.locator('#error')).toContainText('адрес');
+  expect(await page.evaluate(() => window.__test.calls.some(c => c.cmd === 'vpn_connect'))).toBe(false);
+});
+
+test('changing portal drops a password saved for another portal', async ({page}) => {
+  await launch(page, {credential:{portal:'gp.domru.ru',username:'sample-user',password:'sample-secret'}});
+  await expect(page.locator('#password')).toHaveValue('sample-secret');
+  await page.locator('#show-info').click();
+  await page.locator('#portal').fill('gpm.domru.ru');
+  await page.locator('#close-info').click();
+  await expect(page.locator('#password')).toHaveValue('');
+  await expect(page.locator('#remember')).not.toBeChecked();
 });
 
 test('prefills the next OTP field from memory without persisting codes', async ({page}) => {

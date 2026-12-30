@@ -6,7 +6,7 @@ import { version } from '../package.json';
 type PromptKind = 'username' | 'password' | 'mfa' | 'challenge' | 'gateway' | 'text';
 interface Prompt { requestId: string; kind: PromptKind; message: string; choices: string[]; }
 interface Snapshot { revision: number; state: string; message: string; active: boolean; cleanupRequired: boolean; portal: string; socksPort: number; prompt: Prompt | null; hasLog?: boolean; }
-interface Settings { portal: string; username: string; socksPort: number; gateway: string; }
+interface Settings { portal: string; username: string; socksPort: number; gateway: string; clientOs: string; }
 interface Credential { portal?: string | null; username: string; password: string; }
 type UpdateStatus =
   | { status: 'checking' }
@@ -15,6 +15,13 @@ type UpdateStatus =
   | { status: 'error'; message: string };
 interface SpeedTestResult { latencyMs: number; mbps: number; }
 const KEY = 'gp-relay.connection-settings.v1';
+const DEFAULT_PORTAL = 'gp.domru.ru';
+const CLIENT_OS = ['', 'win', 'mac-intel', 'linux'];
+const HOST_ERROR = 'Некорректный адрес портала: допустимы только буквы, цифры и символы . _ : / -';
+function validHost(value: string): boolean {
+  if (value === '') return true;
+  return /^[A-Za-z0-9._:/-]+$/.test(value) && !value.startsWith('-');
+}
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 $('app-version').textContent = version;
 const ui = {
@@ -28,6 +35,7 @@ const ui = {
   speed: $('speed'), speedTest: $<HTMLButtonElement>('speed-test'), speedResult: $('speed-result'),
   gatewayCurrent: $('gateway-current'), resetGateway: $<HTMLButtonElement>('reset-gateway'),
   openLog: $<HTMLButtonElement>('open-log'),
+  portal: $<HTMLInputElement>('portal'), clientOs: $<HTMLSelectElement>('client-os'),
 };
 let snapshot: Snapshot = { revision: -1, state: 'idle', message: 'Не подключён', active: false, cleanupRequired: false, portal: '', socksPort: 1080, prompt: null };
 let ready = false;
@@ -45,18 +53,21 @@ let speedRun = 0;
 let speedResult = '';
 let speedError = '';
 let lastOtp = '';
+let portalValid = true;
+let credentialPortal: string | null = null;
 function readSettings(): Settings {
-  const defaults = { portal: 'gp.domru.ru', username: '', socksPort: 1080, gateway: '' };
+  const defaults = { portal: DEFAULT_PORTAL, username: '', socksPort: 1080, gateway: '', clientOs: '' };
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
     return { portal: typeof saved.portal === 'string' && saved.portal.trim() ? saved.portal.trim() : defaults.portal,
       username: typeof saved.username === 'string' ? saved.username : '',
       socksPort: Number.isInteger(saved.socksPort) && saved.socksPort > 0 && saved.socksPort <= 65535 ? saved.socksPort : 1080,
-      gateway: typeof saved.gateway === 'string' ? saved.gateway : '' };
+      gateway: typeof saved.gateway === 'string' ? saved.gateway : '',
+      clientOs: CLIENT_OS.includes(saved.clientOs) ? saved.clientOs : '' };
   } catch { return defaults; }
 }
 function saveSettings() {
-  const next: Settings = { portal: settings.portal, username: ui.username.value.trim(), socksPort: Number(ui.port.value), gateway: settings.gateway };
+  const next: Settings = { portal: settings.portal, username: ui.username.value.trim(), socksPort: Number(ui.port.value), gateway: settings.gateway, clientOs: settings.clientOs };
   try { localStorage.setItem(KEY, JSON.stringify(next)); } catch { /* still usable for this launch */ }
 }
 function error(message: unknown = '') { ui.error.textContent = String(message); ui.error.hidden = !message; }
@@ -188,10 +199,11 @@ ui.form.addEventListener('submit', async event => {
     await stopConnection(); return;
   }
   if (!ui.form.reportValidity()) return;
+  if (!portalValid) { error(HOST_ERROR); return; }
   busy = true; render(); error(); saveSettings();
   lastOtp = '';
   try {
-    await invoke('vpn_connect', { settings: { portal: settings.portal, socksPort: Number(ui.port.value), gateway: settings.gateway || null },
+    await invoke('vpn_connect', { settings: { portal: settings.portal, socksPort: Number(ui.port.value), gateway: settings.gateway || null, clientOs: settings.clientOs || null },
       auth: { username: ui.username.value.trim(), password: ui.password.value, rememberPassword: ui.remember.checked } });
     await refresh();
   } catch (e) { error(e); }
@@ -248,7 +260,17 @@ ui.reveal.addEventListener('click', () => {
 });
 ui.username.addEventListener('input', saveSettings);
 ui.port.addEventListener('input', saveSettings);
-ui.remember.addEventListener('change', async () => { if (!ui.remember.checked) { try { await invoke('credential_delete'); } catch(e) { error(e); } } });
+ui.remember.addEventListener('change', async () => { if (!ui.remember.checked) { credentialPortal = null; try { await invoke('credential_delete'); } catch(e) { error(e); } } });
+ui.portal.addEventListener('input', () => {
+  const value = ui.portal.value.trim();
+  portalValid = validHost(value);
+  if (!portalValid) { error(HOST_ERROR); return; }
+  error();
+  settings.portal = value || DEFAULT_PORTAL;
+  if (credentialPortal && settings.portal !== credentialPortal) { ui.password.value = ''; ui.remember.checked = false; credentialPortal = null; }
+  saveSettings();
+});
+ui.clientOs.addEventListener('change', () => { settings.clientOs = ui.clientOs.value; saveSettings(); });
 function hidePanel() { void invoke('panel_hide').catch(error); }
 function toggleInfo(open: boolean) {
   infoOpen = open;
@@ -270,6 +292,7 @@ window.addEventListener('focus', () => { void refresh(); });
 window.addEventListener('blur', () => { ui.password.type = 'password'; ui.reveal.setAttribute('aria-pressed','false'); ui.reveal.setAttribute('aria-label','Показать пароль'); });
 const settings = readSettings();
 ui.resetGateway.addEventListener('click', () => { settings.gateway = ''; saveSettings(); renderGateway(); });
+ui.portal.value = settings.portal; ui.clientOs.value = settings.clientOs;
 ui.username.value = settings.username; ui.port.value = String(settings.socksPort);
 let lastHeight = 0;
 const observer = new ResizeObserver(() => {
@@ -296,6 +319,7 @@ async function setup() {
       if (credential && (!credential.portal || credential.portal === settings.portal)) {
         ui.username.value = credential.username; ui.password.value = credential.password;
         ui.remember.checked = true;
+        credentialPortal = credential.portal || settings.portal;
       }
     } catch (e) { credentialError = e; }
     ready = true;

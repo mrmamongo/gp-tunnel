@@ -148,6 +148,13 @@ pub(crate) fn parse_openconnect_status(text: &str) -> Option<OpenConnectStatus> 
     None
 }
 
+pub(crate) fn portal_has_no_gateways(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("has-config>no")
+        || lower.contains("lists no gateway servers")
+        || lower.contains("failed to parse xml server response")
+}
+
 pub(crate) fn disconnect_bytes() -> &'static [u8] {
     // socat runs openconnect in a PTY inside the container; ETX is therefore
     // the portable equivalent of pressing Ctrl-C in the foreground process.
@@ -351,6 +358,25 @@ mod tests {
         assert_eq!(validate_token("gp.domru.ru", "portal"), Ok(()));
         assert!(validate_token("", "portal").is_err());
         assert!(validate_token("gp.domru.ru; rm -rf /", "portal").is_err());
+    }
+
+    #[test]
+    fn detects_portal_answer_without_client_configuration() {
+        assert!(portal_has_no_gateways(
+            "<policy>\n<has-config>no</has-config>\n<user-group-loaded>yes</user-group-loaded>\n</policy>"
+        ));
+        assert!(portal_has_no_gateways(
+            "GlobalProtect portal configuration lists no gateway servers."
+        ));
+        assert!(portal_has_no_gateways("Failed to parse XML server response"));
+        assert!(!portal_has_no_gateways(
+            "Portal reports GlobalProtect version 6.3.3-1121\n3 gateway servers available:\n  gp.domru.ru (gp.domru.ru)"
+        ));
+        assert!(!portal_has_no_gateways("<has-config>yes</has-config>"));
+        assert!(!portal_has_no_gateways(
+            "Server certificate verify failed: certificate has expired"
+        ));
+        assert!(!portal_has_no_gateways(""));
     }
 
     #[test]
